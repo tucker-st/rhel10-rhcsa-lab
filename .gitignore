@@ -1,7 +1,21 @@
-*.iso
-*.qcow2
-*.utm
+# macOS
 .DS_Store
-# macOS extended attribute files (common on non-APFS external drives)
 ._*
+.AppleDouble
+.LSOverride
 
+# UTM / VM artifacts (never commit)
+*.utm
+*.qcow2
+*.iso
+*.img
+*.raw
+*.vhdx
+*.vmdk
+
+# Local working/output directories (keep out of git)
+vms/
+instances/
+templates/
+seed/
+*.log
