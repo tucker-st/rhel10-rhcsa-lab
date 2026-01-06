@@ -1,0 +1,7 @@
+*.iso
+*.qcow2
+*.utm
+.DS_Store
+# macOS extended attribute files (common on non-APFS external drives)
+._*
+
