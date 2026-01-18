@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# labctl: Student-friendly UTM controller (App Store) for template-based RHCSA lab.
+#
+# Key behavior:
+# - Clones template .utm bundles into instances/
+# - BEFORE import, rewrites each instance's config.plist:
+#     :Information:Name  -> desired instance name (RHCSA-Infra / RHCSA-Student)
+#     :Information:UUID  -> fresh uuidgen (prevents collisions / name weirdness)
+# - Imports instances into UTM
+# - Starts by UUID (id) and caches ids in instances/.utm-ids
+#
+# Why this exists:
+# UTM's scripting interface exposes virtual machine "name" as read-only, so the only reliable way
+# to ensure imported VMs have friendly names is to edit the instance bundle's config.plist.
+
+LAB_NAME="${LAB_NAME:-RHCSA-Lab}"
+UTM_LABS_DIR="${UTM_LABS_DIR:-}"
+
+INFRA_TEMPLATE_VM_NAME="${INFRA_TEMPLATE_VM_NAME:-RHCSA-Infra-TEMPLATE}"
+STUDENT_TEMPLATE_VM_NAME="${STUDENT_TEMPLATE_VM_NAME:-RHCSA-Student-TEMPLATE}"
+
+INFRA_INSTANCE_VM_NAME="${INFRA_INSTANCE_VM_NAME:-RHCSA-Infra}"
+STUDENT_INSTANCE_VM_NAME="${STUDENT_INSTANCE_VM_NAME:-RHCSA-Student}"
+
+INFRA_TEMPLATE_BUNDLE="${INFRA_TEMPLATE_BUNDLE:-${INFRA_TEMPLATE_VM_NAME}.utm}"
+STUDENT_TEMPLATE_BUNDLE="${STUDENT_TEMPLATE_BUNDLE:-${STUDENT_TEMPLATE_VM_NAME}.utm}"
+
+INFRA_INSTANCE_BUNDLE="${INFRA_INSTANCE_BUNDLE:-${INFRA_INSTANCE_VM_NAME}.utm}"
+STUDENT_INSTANCE_BUNDLE="${STUDENT_INSTANCE_BUNDLE:-${STUDENT_INSTANCE_VM_NAME}.utm}"
+
+say() { printf "==> %s\n" "$*"; }
+die() { printf "ERROR: %s\n" "$*" >&2; exit 1; }
+
+is_macos() { [[ "$(uname -s)" == "Darwin" ]]; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"; }
+utm_app_exists() { [[ -d "/Applications/UTM.app" ]] || [[ -d "$HOME/Applications/UTM.app" ]]; }
+
+guess_utm_labs_dir() {
+  local d
+  for d in /Volumes/*/UTM-Labs "$HOME/UTM-Labs"; do
+    [[ -d "$d" ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+ensure_paths() {
+  if [[ -z "${UTM_LABS_DIR}" ]]; then
+    if UTM_LABS_DIR="$(guess_utm_labs_dir)"; then :; else
+      die "UTM_LABS_DIR not set and no /Volumes/*/UTM-Labs found. Set it, e.g.: export UTM_LABS_DIR='/Volumes/<EXT_DRIVE>/UTM-Labs'"
+    fi
+  fi
+  [[ -d "${UTM_LABS_DIR}" ]] || die "UTM_LABS_DIR does not exist: ${UTM_LABS_DIR}"
+  TEMPLATES_DIR="${TEMPLATES_DIR:-${UTM_LABS_DIR}/templates}"
+  INSTANCES_DIR="${INSTANCES_DIR:-${UTM_LABS_DIR}/instances}"
+  mkdir -p "${TEMPLATES_DIR}" "${INSTANCES_DIR}"
+  ID_FILE="${ID_FILE:-${INSTANCES_DIR}/.utm-ids}"
+  touch "${ID_FILE}"
+
+  [[ -d "${TEMPLATES_DIR}/${INFRA_TEMPLATE_BUNDLE}" ]] || die "Missing infra template bundle: ${TEMPLATES_DIR}/${INFRA_TEMPLATE_BUNDLE}"
+  [[ -d "${TEMPLATES_DIR}/${STUDENT_TEMPLATE_BUNDLE}" ]] || die "Missing student template bundle: ${TEMPLATES_DIR}/${STUDENT_TEMPLATE_BUNDLE}"
+}
+
+copy_bundle() {
+  local src="$1" dst="$2"
+  if [[ -d "$dst" ]]; then
+    say "Instance already exists on disk: $(basename "$dst")"
+    return 0
+  fi
+  say "Cloning bundle: $(basename "$src") -> $(basename "$dst")"
+  /usr/bin/ditto "$src" "$dst"
+}
+
+rewrite_instance_identity() {
+  # Update config.plist inside a .utm bundle so UTM displays the desired name.
+  local bundle="$1" desired_name="$2"
+  local plist="${bundle}/config.plist"
+  [[ -f "$plist" ]] || die "Missing config.plist (UTM bundle looks incomplete): $plist"
+
+  local new_uuid
+  new_uuid="$(/usr/bin/uuidgen)"
+
+  # Set :Information:Name and :Information:UUID
+  /usr/libexec/PlistBuddy -c "Set :Information:Name ${desired_name}" "$plist" \
+    || die "Failed to set Information:Name in $plist"
+  /usr/libexec/PlistBuddy -c "Set :Information:UUID ${new_uuid}" "$plist" \
+    || die "Failed to set Information:UUID in $plist"
+
+  say "Updated instance identity: ${desired_name} (UUID=${new_uuid})"
+}
+
+set_id() {
+  local key="$1" val="$2"
+  if grep -q "^${key}=" "${ID_FILE}"; then
+    /usr/bin/sed -i '' "s#^${key}=.*#${key}=${val}#" "${ID_FILE}"
+  else
+    echo "${key}=${val}" >> "${ID_FILE}"
+  fi
+}
+
+get_id() {
+  local key="$1"
+  local line
+  line="$(grep -E "^${key}=" "${ID_FILE}" 2>/dev/null | tail -n1 || true)"
+  [[ -n "${line}" ]] && echo "${line#*=}" || true
+}
+
+utm_import_and_get_id() {
+  local utm_path="$1"
+  /usr/bin/osascript <<APPLESCRIPT
+tell application "UTM"
+  set f to POSIX file "${utm_path}"
+  set vm to import new virtual machine from f
+  return id of vm
+end tell
+APPLESCRIPT
+}
+
+utm_vm_exists_by_id() {
+  local vm_id="$1"
+  /usr/bin/osascript <<APPLESCRIPT
+tell application "UTM"
+  try
+    set _v to virtual machine id "${vm_id}"
+    return "true"
+  on error
+    return "false"
+  end try
+end tell
+APPLESCRIPT
+}
+
+utm_start_by_id() {
+  local vm_id="$1"
+  /usr/bin/osascript <<APPLESCRIPT
+tell application "UTM"
+  set v to virtual machine id "${vm_id}"
+  start v
+end tell
+APPLESCRIPT
+}
+
+utm_stop_by_id() {
+  local vm_id="$1"
+  /usr/bin/osascript <<APPLESCRIPT
+tell application "UTM"
+  set v to virtual machine id "${vm_id}"
+  try
+    stop v by request
+  on error
+    stop v by force
+  end try
+end tell
+APPLESCRIPT
+}
+
+utm_delete_by_id() {
+  local vm_id="$1"
+  /usr/bin/osascript <<APPLESCRIPT
+tell application "UTM"
+  set v to virtual machine id "${vm_id}"
+  delete v
+end tell
+APPLESCRIPT
+}
+
+cmd_doctor() {
+  is_macos || die "This labctl is for macOS + UTM."
+  require_cmd /usr/bin/osascript
+  require_cmd /usr/bin/ditto
+  require_cmd /usr/libexec/PlistBuddy
+  require_cmd /usr/bin/uuidgen
+  utm_app_exists || die "UTM.app not found in /Applications."
+  ensure_paths
+
+  say "Config:"
+  echo "  UTM_LABS_DIR=${UTM_LABS_DIR}"
+  echo "  TEMPLATES_DIR=${TEMPLATES_DIR}"
+  echo "  INSTANCES_DIR=${INSTANCES_DIR}"
+  echo "  ID_FILE=${ID_FILE}"
+  say "Doctor: OK"
+}
+
+cmd_up() {
+  cmd_doctor >/dev/null
+
+  say "Preparing instances..."
+  copy_bundle "${TEMPLATES_DIR}/${INFRA_TEMPLATE_BUNDLE}" "${INSTANCES_DIR}/${INFRA_INSTANCE_BUNDLE}"
+  copy_bundle "${TEMPLATES_DIR}/${STUDENT_TEMPLATE_BUNDLE}" "${INSTANCES_DIR}/${STUDENT_INSTANCE_BUNDLE}"
+
+  # Ensure friendly names BEFORE import
+  rewrite_instance_identity "${INSTANCES_DIR}/${INFRA_INSTANCE_BUNDLE}" "${INFRA_INSTANCE_VM_NAME}"
+  rewrite_instance_identity "${INSTANCES_DIR}/${STUDENT_INSTANCE_BUNDLE}" "${STUDENT_INSTANCE_VM_NAME}"
+
+  say "Importing instances into UTM (recording UUIDs)..."
+  infra_id="$(get_id infra)"
+  if [[ -z "${infra_id}" ]] || [[ "$(utm_vm_exists_by_id "${infra_id}")" != "true" ]]; then
+    infra_id="$(utm_import_and_get_id "${INSTANCES_DIR}/${INFRA_INSTANCE_BUNDLE}")" \
+      || die "Import infra failed. If sandbox perms: open UTM > File > Open... and select: ${INSTANCES_DIR}/${INFRA_INSTANCE_BUNDLE}, then rerun."
+    say "Infra UTM id: ${infra_id}"
+    set_id infra "${infra_id}"
+  else
+    say "Infra UTM id (cached): ${infra_id}"
+  fi
+
+  student_id="$(get_id student)"
+  if [[ -z "${student_id}" ]] || [[ "$(utm_vm_exists_by_id "${student_id}")" != "true" ]]; then
+    student_id="$(utm_import_and_get_id "${INSTANCES_DIR}/${STUDENT_INSTANCE_BUNDLE}")" \
+      || die "Import student failed. If sandbox perms: open UTM > File > Open... and select: ${INSTANCES_DIR}/${STUDENT_INSTANCE_BUNDLE}, then rerun."
+    say "Student UTM id: ${student_id}"
+    set_id student "${student_id}"
+  else
+    say "Student UTM id (cached): ${student_id}"
+  fi
+
+  say "Starting VMs (by UTM id)..."
+  utm_start_by_id "${infra_id}"
+  utm_start_by_id "${student_id}"
+
+  say "UP complete. Open UTM to access consoles."
+}
+
+cmd_down() {
+  cmd_doctor >/dev/null
+  say "Stopping VMs (by UTM id, best-effort)..."
+  infra_id="$(get_id infra)"
+  student_id="$(get_id student)"
+  [[ -n "${infra_id}" ]] && [[ "$(utm_vm_exists_by_id "${infra_id}")" == "true" ]] && utm_stop_by_id "${infra_id}" || true
+  [[ -n "${student_id}" ]] && [[ "$(utm_vm_exists_by_id "${student_id}")" == "true" ]] && utm_stop_by_id "${student_id}" || true
+  say "DOWN complete."
+}
+
+cmd_reset() {
+  cmd_doctor >/dev/null
+  say "Stopping VMs..."
+  cmd_down || true
+
+  say "Deleting VMs from UTM (by id, best-effort)..."
+  infra_id="$(get_id infra)"
+  student_id="$(get_id student)"
+  [[ -n "${infra_id}" ]] && [[ "$(utm_vm_exists_by_id "${infra_id}")" == "true" ]] && utm_delete_by_id "${infra_id}" || true
+  [[ -n "${student_id}" ]] && [[ "$(utm_vm_exists_by_id "${student_id}")" == "true" ]] && utm_delete_by_id "${student_id}" || true
+
+  say "Removing instance bundles from disk..."
+  rm -rf "${INSTANCES_DIR}/${INFRA_INSTANCE_BUNDLE}" "${INSTANCES_DIR}/${STUDENT_INSTANCE_BUNDLE}" || true
+
+  say "Clearing saved IDs..."
+  : > "${ID_FILE}"
+
+  say "RESET complete."
+}
+
+usage() {
+  cat <<EOF
+${LAB_NAME} labctl (UTM App Store)
+
+Usage:
+  ./scripts/labctl doctor
+  ./scripts/labctl up
+  ./scripts/labctl down
+  ./scripts/labctl reset
+
+Recommended:
+  export UTM_LABS_DIR="/Volumes/<EXT_DRIVE>/UTM-Labs"
+
+What this does:
+- clones templates into instances/
+- rewrites instances' config.plist (Information:Name + Information:UUID) so UTM shows friendly names
+- imports instances into UTM
+- starts/stops by UTM VM id
+
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    doctor) cmd_doctor ;;
+    up) cmd_up ;;
+    down) cmd_down ;;
+    reset) cmd_reset ;;
+    -h|--help|help|"") usage ;;
+    *) die "Unknown command: $cmd (use: doctor|up|down|reset)" ;;
+  esac
+}
+
+main "$@"
